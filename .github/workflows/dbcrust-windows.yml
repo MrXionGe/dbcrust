@@ -1,0 +1,72 @@
+name: DBCrust Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build dbcrust.exe (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      # MariaDB uses the MySQL driver.
+      FEATURES: postgres,mysql,sqlite,mssql,oracle,redis,mongodb,clickhouse,elasticsearch
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the selected branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the CLI
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal --no-self-update --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Rust setup failed' }
+          cargo +stable build --locked --release -p dbcrust --bin dbcrust --target $env:TARGET --no-default-features --features $env:FEATURES --message-format=json-render-diagnostics > build.jsonl
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
+
+      - name: Verify drivers and run a SQLite smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The help text includes optional drivers even if they were omitted.
+          $artifacts = Get-Content -LiteralPath 'build.jsonl' -Encoding UTF8 |
+            Where-Object { $_ -match '^\s*\{' } |
+            ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.reason -eq 'compiler-artifact' }
+          $cli = $artifacts | Where-Object { $_.target.name -eq 'dbcrust' -and $_.executable }
+          if (-not $cli) { throw 'No dbcrust executable was built' }
+          foreach ($feature in $env:FEATURES.Split(',')) {
+            if ($cli.features -notcontains $feature) { throw "Missing feature $feature" }
+          }
+          if ($artifacts.target.name -notcontains 'dbcrust_driver_oracle') {
+            throw 'Oracle driver was not compiled'
+          }
+          $exe = "target/$env:TARGET/release/dbcrust.exe"
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot start dbcrust.exe' }
+          $row = & $exe 'sqlite://:memory:' --read-only --no-input --timeout 30 --max-rows 10 -o json -c 'SELECT 42 AS result LIMIT 1'
+          if ($LASTEXITCODE -ne 0) { throw 'SQLite smoke test failed' }
+          $data = $row | ConvertFrom-Json
+          if ($data.row_count -ne 1 -or $data.rows[0][0] -ne '42') { throw "Unexpected SQLite response $row" }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          @(
+            "### $version (Windows x64)"
+            "- Commit: $env:GITHUB_SHA"
+            "- Features: $env:FEATURES"
+            "- SHA256: $hash"
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+
+      - name: Upload dbcrust.exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/${{ env.TARGET }}/release/dbcrust.exe
+          archive: false
+          if-no-files-found: error
