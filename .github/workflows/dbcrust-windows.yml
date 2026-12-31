@@ -2,6 +2,12 @@ name: DBCrust Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream release (latest stable, or a version such as v1.2.0 or 1.2.0)"
+        type: string
+        required: false
+        default: latest
 
 permissions:
   contents: read
@@ -20,9 +26,41 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Check out the selected branch
+      - name: Resolve the upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'clement-tourriere/dbcrust'
+          $requested = ([string]$env:REQUESTED_VERSION).Trim()
+          $pattern = '^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$'
+          if (-not $requested -or $requested -eq 'latest') {
+            $endpoint = 'latest'
+          } elseif ($requested -match $pattern) {
+            $endpoint = 'tags/v' + ($requested -replace '^v', '')
+          } else {
+            throw 'Enter latest or a release version such as v1.2.0 or 1.2.0.'
+          }
+          $tag = gh api "repos/$repo/releases/$endpoint" --jq .tag_name
+          if ($LASTEXITCODE -ne 0 -or $tag -notmatch $pattern) {
+            throw "Cannot find a published DBCrust release for '$requested'."
+          }
+          # Resolve the tag itself, since target_commitish can be a moving branch.
+          $sha = gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') {
+            throw "Cannot resolve upstream tag $tag."
+          }
+          Write-Host "Building $repo $tag at $sha"
+          "tag=$tag" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding UTF8
+          "sha=$sha" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding UTF8
+
+      - name: Check out the upstream release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: clement-tourriere/dbcrust
+          ref: ${{ steps.release.outputs.sha }}
           persist-credentials: false
 
       - name: Build the CLI
@@ -34,6 +72,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
 
       - name: Verify drivers and run a SQLite smoke test
+        env:
+          SOURCE_TAG: ${{ steps.release.outputs.tag }}
+          SOURCE_SHA: ${{ steps.release.outputs.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           # The help text includes optional drivers even if they were omitted.
@@ -59,7 +100,8 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           @(
             "### $version (Windows x64)"
-            "- Commit: $env:GITHUB_SHA"
+            "- Release: [$env:SOURCE_TAG](https://github.com/clement-tourriere/dbcrust/releases/tag/$env:SOURCE_TAG)"
+            "- Source: [$env:SOURCE_SHA](https://github.com/clement-tourriere/dbcrust/commit/$env:SOURCE_SHA)"
             "- Features: $env:FEATURES"
             "- SHA256: $hash"
           ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
